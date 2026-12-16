@@ -20,14 +20,24 @@ CUDA requires cuBLAS/cuBLASLt; HIP requires hipBLAS/hipBLASLt. Load the SOFIE
 package environment so `SOFIE_ROOT`, `ALPAKA_ROOT`, and `SOFIEBLAS_ROOT` locate
 the installed headers when models are compiled at runtime.
 
-Use GPU TPC cluster finding, `nnInferenceDevice=cuda` or `rocm` as appropriate,
+SOFIE also runs on the CPU, for FP32 and FP16 models, when TPC cluster finding runs on the host:
+set `nnInferenceDevice=cpu` (the default). The model is compiled at startup for the serial alpaka
+CPU accelerator with a host C++20 compiler (`g++` on PATH, or `sofie-cpu-compiler`); no
+`sofie-architecture` is needed. Each clusterizer lane has its own session that runs synchronously
+on the calling thread, so there is no restriction on the number of lanes. The host path
+needs only one-thread-per-element kernels (dense `Gemm`/`MatMul`, activations and
+element-wise operators); operators whose kernels need several threads per block (e.g. `Softmax`,
+`Reduce*`, normalizations) are not supported on the CPU. FP16 is computed in FP32 on the CPU
+and stored as binary16, so it is not faster than FP32 there.
+
+For the GPU use GPU TPC cluster finding, `nnInferenceDevice=cuda` or `rocm` as appropriate,
 local classification/regression ONNX paths with `nnLoadFromCCDB=0`, or
 `nnLoadFromCCDB=1` to parse the ONNX buffers fetched by the existing CCDB workflow.
 CCDB model slots follow `nnEvalMode` (classification, regression 1, optional regression 2). Set both
 `nnInferenceInputDType` and `nnInferenceOutputDType` to matching `FP32` or `FP16`
 and use ONNX models of that precision. FP16 inputs, weights, intermediate tensors
 and outputs stay in binary16, with FP32 GEMM/reduction accumulation. Dense models
-use hipBLAS/rocBLAS on HIP, including gfx906, without requiring hipBLASLt kernels. Unsupported graphs and CPU SOFIE inference fail explicitly.
+use hipBLAS/rocBLAS on HIP, including gfx906, without requiring hipBLASLt kernels. Unsupported graphs fail explicitly.
 
 Each distinct local model path is parsed and compiled once during chain initialization.
 For CCDB, initialization is deferred until the first event has loaded its calibration

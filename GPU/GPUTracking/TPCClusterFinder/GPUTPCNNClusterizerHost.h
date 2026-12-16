@@ -16,6 +16,7 @@
 #define O2_GPUTPCNNCLUSTERIZERHOST_H
 
 #include <array>
+#include <cstdint>
 #include <string_view>
 #include <string>
 #include <unordered_map>
@@ -45,6 +46,10 @@ struct GPUSettingsProcessingNNclusterizer;
 class GPUTPCNNClusterizerHost
 {
  public:
+  enum class SofieBackend : uint8_t { CUDA,
+                                      HIP,
+                                      CPU };
+
   GPUTPCNNClusterizerHost() = default;
   GPUTPCNNClusterizerHost(const GPUSettingsProcessingNNclusterizer& settings, bool useDeterministicMode = false) { init(settings, useDeterministicMode); }
 
@@ -53,7 +58,7 @@ class GPUTPCNNClusterizerHost
   void createBoundary(GPUTPCNNClusterizer&);
   void createIndexLookup(GPUTPCNNClusterizer&);
 
-  void initSofie(const GPUSettingsProcessingNNclusterizer&, void* stream, int32_t device, bool hip, const GPUTPCNNClusterizerHost* source = nullptr, const std::array<std::string_view, 3>& buffers = {}, const GPUTPCNNClusterizerHost* previous = nullptr);
+  void initSofie(const GPUSettingsProcessingNNclusterizer&, void* stream, int32_t device, SofieBackend backend, const GPUTPCNNClusterizerHost* source = nullptr, const std::array<std::string_view, 3>& buffers = {}, const GPUTPCNNClusterizerHost* previous = nullptr);
   bool hasSofieBuffers(const std::array<std::string_view, 3>& buffers) const;
   void useSofie(const GPUTPCNNClusterizerHost&);
   void bindSofieWorkspace(void* workspace, size_t bytes);

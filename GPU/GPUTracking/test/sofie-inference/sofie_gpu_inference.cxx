@@ -38,9 +38,9 @@ namespace
 
 struct Arguments {
   std::string modelPath;
-  std::string backend;      // cuda | hip
+  std::string backend;      // cuda | hip | cpu
   std::string architecture; // sm_80, gfx908, ...
-  std::string compiler;     // nvcc / hipcc, empty: found in PATH by SOFIE
+  std::string compiler;     // nvcc / hipcc / g++ (cpu), empty: found in PATH by SOFIE
   int deviceId = 0;
   size_t batch = 64;
   size_t expectedInputElements = 0;
@@ -57,7 +57,7 @@ std::string toLower(std::string value)
 void usage(const char* argv0)
 {
   std::cerr << "usage: " << argv0
-            << " --model MODEL.onnx --backend cuda|hip --architecture ARCH [--compiler PATH] [--device-id N]"
+            << " --model MODEL.onnx --backend cuda|hip|cpu [--architecture ARCH] [--compiler PATH] [--device-id N]"
                " [--batch N] [--expected-input-elements N] [--expected-output-elements N] [--tolerance X]\n";
 }
 
@@ -100,10 +100,10 @@ Arguments parseArguments(int argc, char** argv)
   if (args.modelPath.empty()) {
     throw std::runtime_error("--model is required");
   }
-  if (args.backend != "cuda" && args.backend != "hip") {
-    throw std::runtime_error("--backend must be one of: cuda, hip");
+  if (args.backend != "cuda" && args.backend != "hip" && args.backend != "cpu") {
+    throw std::runtime_error("--backend must be one of: cuda, hip, cpu");
   }
-  if (args.architecture.empty()) {
+  if (args.backend != "cpu" && args.architecture.empty()) {
     throw std::runtime_error("--architecture is required (e.g. sm_80 or gfx908)");
   }
   if (args.batch == 0) {
@@ -266,11 +266,15 @@ int main(int argc, char** argv)
     const auto args = parseArguments(argc, argv);
     using Model = SOFIE::RGPUModel;
 
-    GPURuntime runtime(args.backend);
-    if (runtime.deviceCount() <= args.deviceId) {
-      throw std::runtime_error("GPU device " + std::to_string(args.deviceId) + " is not available (" + std::to_string(runtime.deviceCount()) + " devices found)");
+    const bool cpu = args.backend == "cpu";
+    std::unique_ptr<GPURuntime> gpu; // not used by the CPU backend, the buffers are host memory
+    if (!cpu) {
+      gpu = std::make_unique<GPURuntime>(args.backend);
+      if (gpu->deviceCount() <= args.deviceId) {
+        throw std::runtime_error("GPU device " + std::to_string(args.deviceId) + " is not available (" + std::to_string(gpu->deviceCount()) + " devices found)");
+      }
+      gpu->setDevice(args.deviceId);
     }
-    runtime.setDevice(args.deviceId);
 
     SOFIE::RModelParser_ONNX parser;
     Model model(parser.Parse(args.modelPath));
@@ -287,18 +291,26 @@ int main(int argc, char** argv)
       throw std::runtime_error("model output element count is " + std::to_string(outputSize) + ", expected " + std::to_string(args.expectedOutputElements));
     }
 
-    // Compile the model for the target GPU (runtime compilation with nvcc / hipcc)
-    model.Compile({args.backend == "hip" ? Model::Backend::HIP : Model::Backend::CUDA, args.compiler, args.architecture});
-    std::cout << "compilation for " << args.backend << " / " << args.architecture << " succeeded\n";
+    // Compile the model for the target (runtime compilation with nvcc / hipcc / a host C++ compiler)
+    model.Compile({cpu ? Model::Backend::CPU : args.backend == "hip" ? Model::Backend::HIP : Model::Backend::CUDA, args.compiler, args.architecture});
+    std::cout << "compilation for " << args.backend << " / " << (cpu ? "host" : args.architecture) << " succeeded\n";
 
-    void* stream = runtime.createStream();
+    void* stream = cpu ? nullptr : gpu->createStream();
     {
       const size_t maxBatch = std::max<size_t>(args.batch, 256);
       auto session = model.CreateSession(stream, args.deviceId, maxBatch);
       std::unique_ptr<DeviceBuffer> workspace;
+      std::vector<char> hostWorkspace;
       if (session->WorkspaceSize()) {
-        workspace = std::make_unique<DeviceBuffer>(runtime, session->WorkspaceSize() + Model::WorkspaceAlignment());
-        const size_t address = reinterpret_cast<size_t>(workspace->get());
+        void* base;
+        if (cpu) {
+          hostWorkspace.resize(session->WorkspaceSize() + Model::WorkspaceAlignment());
+          base = hostWorkspace.data();
+        } else {
+          workspace = std::make_unique<DeviceBuffer>(*gpu, session->WorkspaceSize() + Model::WorkspaceAlignment());
+          base = workspace->get();
+        }
+        const size_t address = reinterpret_cast<size_t>(base);
         const size_t aligned = (address + Model::WorkspaceAlignment() - 1) / Model::WorkspaceAlignment() * Model::WorkspaceAlignment();
         session->SetWorkspace(reinterpret_cast<void*>(aligned), session->WorkspaceSize());
       }
@@ -310,15 +322,19 @@ int main(int argc, char** argv)
           input[row * inputSize + j] = (static_cast<int>((row * 7 + j) % 23) - 11) * 0.03125f;
         }
       }
-      DeviceBuffer deviceInput(runtime, input.size() * sizeof(float));
-      DeviceBuffer deviceOutput(runtime, args.batch * outputSize * sizeof(float));
-      runtime.toDevice(deviceInput.get(), input.data(), input.size() * sizeof(float));
-
-      session->Infer(deviceInput.get(), deviceOutput.get(), args.batch);
-      runtime.synchronize(stream);
-
       std::vector<float> output(args.batch * outputSize);
-      runtime.toHost(output.data(), deviceOutput.get(), output.size() * sizeof(float));
+      if (cpu) {
+        session->Infer(input.data(), output.data(), args.batch);
+      } else {
+        DeviceBuffer deviceInput(*gpu, input.size() * sizeof(float));
+        DeviceBuffer deviceOutput(*gpu, args.batch * outputSize * sizeof(float));
+        gpu->toDevice(deviceInput.get(), input.data(), input.size() * sizeof(float));
+
+        session->Infer(deviceInput.get(), deviceOutput.get(), args.batch);
+        gpu->synchronize(stream);
+
+        gpu->toHost(output.data(), deviceOutput.get(), output.size() * sizeof(float));
+      }
 
       for (size_t i = 0; i < output.size(); ++i) {
         if (!std::isfinite(output[i])) {
@@ -354,9 +370,11 @@ int main(int argc, char** argv)
 #else
       std::cout << "built without ONNXRuntime, skipping the comparison with the CPU reference\n";
 #endif
-      std::cout << "backend=" << args.backend << " architecture=" << args.architecture << " batch=" << args.batch << " total_outputs=" << output.size() << "\n";
+      std::cout << "backend=" << args.backend << " architecture=" << (cpu ? "host" : args.architecture) << " batch=" << args.batch << " total_outputs=" << output.size() << "\n";
     }
-    runtime.destroyStream(stream);
+    if (!cpu) {
+      gpu->destroyStream(stream);
+    }
     return 0;
   } catch (const std::exception& ex) {
     std::cerr << "error: " << ex.what() << "\n";

@@ -23,6 +23,9 @@
 #include "DataFormatsTPC/Constants.h"
 #include "clusterFinderDefs.h"
 
+#include <algorithm>
+#include <cctype>
+
 #ifdef GPUCA_HAS_ONNX
 #include <onnxruntime_cxx_api.h>
 #include <atomic>
@@ -326,10 +329,12 @@ MockedOrtAllocator* GPUTPCNNClusterizerHost::getMockedAllocator()
 
 #endif
 
-void GPUTPCNNClusterizerHost::initSofie(const GPUSettingsProcessingNNclusterizer& settings, void* stream, int32_t device, bool hip, const GPUTPCNNClusterizerHost* source, const std::array<std::string_view, 3>& buffers, const GPUTPCNNClusterizerHost* previous)
+void GPUTPCNNClusterizerHost::initSofie(const GPUSettingsProcessingNNclusterizer& settings, void* stream, int32_t device, SofieBackend backend, const GPUTPCNNClusterizerHost* source, const std::array<std::string_view, 3>& buffers, const GPUTPCNNClusterizerHost* previous)
 {
 #ifdef GPUCA_HAS_SOFIE
   using Model = SOFIE::RGPUModel;
+  const bool hip = backend == SofieBackend::HIP;
+  const bool cpu = backend == SofieBackend::CPU;
   if (!settings.nnClusterizerBatchedMode || settings.nnClusterizerBatchedMode > static_cast<unsigned>(std::numeric_limits<int32_t>::max())) {
     throw std::runtime_error("SOFIE requires a positive batch capacity within int32 range");
   }
@@ -346,8 +351,13 @@ void GPUTPCNNClusterizerHost::initSofie(const GPUSettingsProcessingNNclusterizer
   if (inputType != precision(settings.nnInferenceOutputDType)) {
     throw std::runtime_error("SOFIE requires matching model, input and output precision");
   }
-  if (settings.nnInferenceDevice != (hip ? "rocm" : "cuda") && settings.nnInferenceDevice != (hip ? "ROCM" : "CUDA")) {
-    throw std::runtime_error("SOFIE inference device must match the reconstruction backend (cuda or rocm)");
+  {
+    std::string deviceName = settings.nnInferenceDevice;
+    std::transform(deviceName.begin(), deviceName.end(), deviceName.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (deviceName != (cpu ? "cpu" : hip ? "rocm"
+                                     : "cuda")) {
+      throw std::runtime_error(cpu ? "SOFIE inference device must be cpu when TPC cluster finding runs on the CPU" : "SOFIE inference device must match the reconstruction backend (cuda or rocm)");
+    }
   }
   size_t inputSize = 1;
   for (int radius : {settings.nnClusterizerSizeInputRow, settings.nnClusterizerSizeInputPad, settings.nnClusterizerSizeInputTime}) {
@@ -410,7 +420,9 @@ void GPUTPCNNClusterizerHost::initSofie(const GPUSettingsProcessingNNclusterizer
       }
       if (!model) {
         GPUInfo("SOFIE: preparing model %zu (%s), backend=%s, architecture=%s, precision=%s",
-                i, paths[i].c_str(), hip ? "HIP" : "CUDA", settings.sofieArchitecture.c_str(),
+                i, paths[i].c_str(), cpu ? "CPU" : hip ? "HIP"
+                                                   : "CUDA",
+                cpu ? "none" : settings.sofieArchitecture.c_str(),
                 inputType == Model::Precision::Float16 ? "FP16" : "FP32");
         if (settings.nnLoadFromCCDB) {
           std::istringstream input(state->buffers[i], std::ios::in | std::ios::binary);
@@ -424,7 +436,11 @@ void GPUTPCNNClusterizerHost::initSofie(const GPUSettingsProcessingNNclusterizer
         if (model->InputSize() != inputSize || model->OutputSize() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) / settings.nnClusterizerBatchedMode) {
           throw std::runtime_error("SOFIE model shape does not match the clusterizer window or index range: " + paths[i]);
         }
-        model->Compile({hip ? Model::Backend::HIP : Model::Backend::CUDA, settings.sofieCompiler, settings.sofieArchitecture});
+        if (cpu) {
+          model->Compile({Model::Backend::CPU, settings.sofieCpuCompiler, ""});
+        } else {
+          model->Compile({hip ? Model::Backend::HIP : Model::Backend::CUDA, settings.sofieCompiler, settings.sofieArchitecture});
+        }
         GPUInfo("SOFIE: model %zu compilation succeeded, input=%zu, output=%zu",
                 i, model->InputSize(), model->OutputSize());
       } else {

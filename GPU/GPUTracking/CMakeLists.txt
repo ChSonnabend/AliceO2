@@ -464,6 +464,7 @@ if(ALIGPU_BUILD_TYPE STREQUAL "O2")
     install(PROGRAMS
             ${SOFIE_INFERENCE_TEST_DIR}/run-ci-sofie-inference-test.sh
             ${SOFIE_INFERENCE_TEST_DIR}/run-sofie-all-backends.sh
+            ${SOFIE_INFERENCE_TEST_DIR}/run-sofie-cpu.sh
             ${SOFIE_INFERENCE_TEST_DIR}/run-sofie-cuda.sh
             ${SOFIE_INFERENCE_TEST_DIR}/run-sofie-hip.sh
             DESTINATION ${SOFIE_INFERENCE_INSTALL_DIR})

@@ -54,8 +54,10 @@ void GPUChainTracking::ReleaseNNClusterizer()
 {
 #ifdef GPUCA_HAS_SOFIE
   if (!mSofieApplications.empty()) {
-    const auto context = GetThreadContext();
-    SynchronizeGPU();
+    if (GetRecoStepsGPU() & RecoStep::TPCClusterFinding) {
+      const auto context = GetThreadContext();
+      SynchronizeGPU();
+    }
     mSofieApplications.clear();
   }
 #endif
@@ -90,36 +92,43 @@ void GPUChainTracking::InitSofieClusterizer(bool deferCCDB)
   if (previous && (!settings.nnLoadFromCCDB || previous->hasSofieBuffers(buffers))) {
     return;
   }
+  using SofieBackend = GPUTPCNNClusterizerHost::SofieBackend;
+  const bool gpuClusterizer = GetRecoStepsGPU() & RecoStep::TPCClusterFinding;
   const bool hip = mRec->GetDeviceType() == GPUReconstruction::DeviceType::HIP;
-  if ((!hip && mRec->GetDeviceType() != GPUReconstruction::DeviceType::CUDA) || !(GetRecoStepsGPU() & RecoStep::TPCClusterFinding)) {
-    throw std::runtime_error("SOFIE requires TPC cluster finding on CUDA or HIP");
+  if (gpuClusterizer && !hip && mRec->GetDeviceType() != GPUReconstruction::DeviceType::CUDA) {
+    throw std::runtime_error("SOFIE requires TPC cluster finding on CUDA, HIP or the CPU");
   }
+  // TPC cluster finding on the host runs SOFIE on the CPU, with the sessions executing synchronously on the calling thread
+  const SofieBackend backend = !gpuClusterizer ? SofieBackend::CPU : hip ? SofieBackend::HIP
+                                                                         : SofieBackend::CUDA;
   const int lanes = GetProcessingSettings().nTPCClustererLanes;
-  if (lanes < 1 || lanes > 4 || static_cast<uint32_t>(lanes) > mRec->NStreams()) {
-    throw std::runtime_error("SOFIE clusterizer requires 1..4 lanes and a stream for each lane");
+  if (lanes < 1 || (gpuClusterizer && (lanes > 4 || static_cast<uint32_t>(lanes) > mRec->NStreams()))) {
+    throw std::runtime_error(gpuClusterizer ? "SOFIE clusterizer requires 1..4 lanes and a stream for each lane" : "SOFIE clusterizer requires at least 1 lane");
   }
   if (deferCCDB && settings.nnLoadFromCCDB) {
     return;
   }
   GPUInfo("SOFIE: %s, backend=%s, device=%d, lanes=%d, source=%s, batch capacity=%u",
           previous ? "CCDB model change detected; reloading" : "initializing",
-          hip ? "HIP" : "CUDA", GetNativeGPUDevice(), lanes,
+          backend == SofieBackend::CPU ? "CPU" : hip ? "HIP"
+                                                      : "CUDA",
+          gpuClusterizer ? GetNativeGPUDevice() : 0, lanes,
           settings.nnLoadFromCCDB ? "CCDB" : "local ONNX files", settings.nnClusterizerBatchedMode);
   std::vector<std::unique_ptr<GPUTPCNNClusterizerHost>> applications;
   for (int lane = 0; lane < lanes; lane++) {
     auto host = std::make_unique<GPUTPCNNClusterizerHost>();
-    host->initSofie(settings, GetNativeGPUStream(lane), GetNativeGPUDevice(), hip, lane ? applications.front().get() : nullptr, buffers, lane ? nullptr : previous);
+    host->initSofie(settings, gpuClusterizer ? GetNativeGPUStream(lane) : nullptr, gpuClusterizer ? GetNativeGPUDevice() : 0, backend, lane ? applications.front().get() : nullptr, buffers, lane ? nullptr : previous);
     GPUTPCNNClusterizer check;
     host->initClusterizer(settings, check);
     applications.push_back(std::move(host));
   }
-  if (previous) {
+  if (previous && gpuClusterizer) {
     SynchronizeGPU();
   }
   const bool reloaded = previous != nullptr;
   mSofieApplications = std::move(applications);
   GPUInfo("SOFIE: %s succeeded; inference backend active on device %d with %d lanes",
-          reloaded ? "CCDB model reload" : "initialization", GetNativeGPUDevice(), lanes);
+          reloaded ? "CCDB model reload" : "initialization", gpuClusterizer ? GetNativeGPUDevice() : 0, lanes);
 #else
   throw std::runtime_error("SOFIE was requested but GPUCA_BUILD_SOFIE is disabled");
 #endif
@@ -135,7 +144,7 @@ std::unique_ptr<GPUChainTrackingNNState> GPUChainTracking::RunTPCClusterizerNN_p
 
   if (nn_settings.applyNNclusterizer) {
     InitSofieClusterizer();
-    int32_t deviceId = nn_settings.mlFramework == "SOFIE" ? GetNativeGPUDevice() : -1;
+    int32_t deviceId = nn_settings.mlFramework == "SOFIE" && doGPU ? GetNativeGPUDevice() : -1;
     int32_t numLanes = GetProcessingSettings().nTPCClustererLanes;
 #ifdef GPUCA_HAS_ONNX
     int32_t maxThreads = mRec->getNKernelHostThreads(true);
