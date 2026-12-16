@@ -273,6 +273,7 @@ void run_completion(uv_work_t* handle, int status)
   state.offerConsumers.clear();
   quotaEvaluator.handleExpired(reportExpiredOffer);
   quotaEvaluator.dispose(task->id.index);
+  DataProcessingDevice::doHousekeeping(ref);
   task->running = false;
 }
 
@@ -587,7 +588,7 @@ auto decongestionCallbackLate = [](AsyncTask& task, size_t aid) -> void {
 // the inputs which are shared between this device and others
 // to the next one in the daisy chain.
 // FIXME: do it in a smarter way than O(N^2)
-static auto forwardInputs = [](ServiceRegistryRef registry, TimesliceSlot slot, std::vector<std::span<fair::mq::MessagePtr>>& currentSetOfInputs,
+static auto forwardInputs = [](ServiceRegistryRef registry, TimesliceSlot slot, SlotArena& currentSetOfInputs,
                                TimesliceIndex::OldestOutputInfo oldestTimeslice, bool copy, bool consume = true) {
   auto& proxy = registry.get<FairMQDeviceProxy>();
 
@@ -600,15 +601,12 @@ static auto forwardInputs = [](ServiceRegistryRef registry, TimesliceSlot slot, 
     if (forwardedParts[fi].Size() == 0) {
       continue;
     }
-    ForwardChannelInfo info = proxy.getForwardChannelInfo(ChannelIndex{fi});
-    auto& parts = forwardedParts[fi];
-    if (info.policy == nullptr) {
-      O2_SIGNPOST_EVENT_EMIT_ERROR(forwarding, sid, "forwardInputs", "Forwarding to %{public}s %d has no policy.", info.name.c_str(), fi);
-      continue;
-    }
-    O2_SIGNPOST_EVENT_EMIT(forwarding, sid, "forwardInputs", "Forwarding to %{public}s %d", info.name.c_str(), fi);
-    info.policy->forward(parts, ChannelIndex{fi}, registry);
+    DataProcessingHelpers::queueOutbound(registry, forwardedParts[fi],
+                                         {.kind = OutboundItem::Kind::Forward, .channel = ChannelIndex{fi}, .slot = slot});
   }
+  // Everything queued above goes out here, before the oldest possible timeslice
+  // is posted below: that ordering is the reason they share a queue.
+  DataProcessingHelpers::drainOutbound(registry);
 
   auto& asyncQueue = registry.get<AsyncQueue>();
   auto& decongestion = registry.get<DecongestionService>();
@@ -619,7 +617,7 @@ static auto forwardInputs = [](ServiceRegistryRef registry, TimesliceSlot slot, 
   O2_SIGNPOST_END(forwarding, sid, "forwardInputs", "Forwarding done");
 };
 
-static auto cleanEarlyForward = [](ServiceRegistryRef registry, TimesliceSlot slot, std::vector<std::span<fair::mq::MessagePtr>>& currentSetOfInputs,
+static auto cleanEarlyForward = [](ServiceRegistryRef registry, TimesliceSlot slot, SlotArena& currentSetOfInputs,
                                    TimesliceIndex::OldestOutputInfo oldestTimeslice, bool copy, bool consume = true) {
   auto& proxy = registry.get<FairMQDeviceProxy>();
 
@@ -628,8 +626,8 @@ static auto cleanEarlyForward = [](ServiceRegistryRef registry, TimesliceSlot sl
                     slot.index, oldestTimeslice.timeslice.value, copy ? "with copy" : "", copy && consume ? " and " : "", consume ? "with consume" : "");
   // Always copy them, because we do not want to actually send them.
   // We merely need the side effect of the consume, if applicable.
-  for (size_t ii = 0, ie = currentSetOfInputs.size(); ii < ie; ++ii) {
-    DataProcessingHelpers::cleanForwardedMessages(currentSetOfInputs[ii], consume);
+  for (size_t ii = 0, ie = currentSetOfInputs.numInputs(); ii < ie; ++ii) {
+    DataProcessingHelpers::cleanForwardedMessages(currentSetOfInputs.cell(ii), consume);
   }
 
   O2_SIGNPOST_END(forwarding, sid, "forwardInputs", "Cleaning done");
@@ -1216,7 +1214,19 @@ void DataProcessingDevice::Run()
   auto* poolSizeEnv = getenv("DPL_THREADPOOL_SIZE");
   bool dplEnableMultithreding = poolSizeEnv && std::atoi(poolSizeEnv) > 0;
 
-  while (state.transitionHandling != TransitionHandlingState::Expired) {
+  // A stream runs doRun on a pool thread and its completion is dispatched on
+  // this loop. Leaving while one is in flight lets FairMQ tear down the
+  // channels under a send which has not finished with them.
+  auto anyStreamRunning = [this]() {
+    return std::any_of(mStreams.begin(), mStreams.end(), [](TaskStreamInfo const& stream) { return stream.running; });
+  };
+
+  // The transition expires in the middle of the body, and what follows it still
+  // matters to a stream which is finishing: the asynchronous queue is drained
+  // down there, and that is how the oldest possible timeslice goes out. So keep
+  // going round rather than breaking out and waiting outside, which would run
+  // the completions but none of the work they queue.
+  while (state.transitionHandling != TransitionHandlingState::Expired || anyStreamRunning()) {
     if (state.nextFairMQState.empty() == false) {
       (void)this->ChangeState(state.nextFairMQState.back());
       state.nextFairMQState.pop_back();
@@ -1277,7 +1287,7 @@ void DataProcessingDevice::Run()
       // - we can trigger further events from the queue
       // - we can guarantee this is the last thing we do in the loop (
       //   assuming no one else is adding to the queue before this point).
-      auto onDrop = [&registry = mServiceRegistry, lid](TimesliceSlot slot, std::vector<std::span<fair::mq::MessagePtr>>& dropped, TimesliceIndex::OldestOutputInfo oldestOutputInfo) {
+      auto onDrop = [&registry = mServiceRegistry, lid](TimesliceSlot slot, SlotArena& dropped, TimesliceIndex::OldestOutputInfo oldestOutputInfo) {
         O2_SIGNPOST_START(device, lid, "run_loop", "Dropping message from slot %" PRIu64 ". Forwarding as needed.", (uint64_t)slot.index);
         ServiceRegistryRef ref{registry};
         ref.get<AsyncQueue>();
@@ -1352,7 +1362,7 @@ void DataProcessingDevice::Run()
     using o2::monitoring::tags::Value;
     // We have an empty stream, let's check if we have enough
     // resources for it to run something
-    if (streamRef.index != -1) {
+    if (streamRef.index != -1 && state.transitionHandling != TransitionHandlingState::Expired) {
       // Synchronous execution of the callbacks. This will be moved in the
       // moved in the on_socket_polled once we have threading in place.
       uv_work_t& handle = mHandles[streamRef.index];
@@ -1550,7 +1560,9 @@ void DataProcessingDevice::doPrepare(ServiceRegistryRef ref)
     O2_SIGNPOST_END(device, dpid, "do_prepare", "Nothing to poll. Waiting for next iteration.");
     return;
   }
-  auto currentOldest = state.inputChannelInfos[pollOrder.front()].oldestForChannel;
+  // A completed channel with nothing left to relay will not send anything anymore, so it must not hold back the others.
+  auto oldestRunning = std::ranges::find_if(pollOrder, [&infos = state.inputChannelInfos](int a) { return infos[a].state != InputChannelState::Completed || infos[a].parts.Size(); });
+  auto currentOldest = state.inputChannelInfos[oldestRunning != pollOrder.end() ? *oldestRunning : pollOrder.front()].oldestForChannel;
   auto currentNewest = state.inputChannelInfos[pollOrder.back()].oldestForChannel;
   auto delta = currentNewest.value - currentOldest.value;
   O2_SIGNPOST_EVENT_EMIT(device, dpid, "do_prepare", "Oldest possible timeframe range %" PRIu64 " => %" PRIu64 " delta %" PRIu64,
@@ -1692,13 +1704,30 @@ void DataProcessingDevice::doRun(ServiceRegistryRef ref)
   if (DataProcessingDevice::tryDispatchComputation(ref, streamContext.completed)) {
     state.lastActiveDataProcessor.store(&context);
   }
+}
+
+// Everything which is not the dispatch itself: expiring dangling inputs creates
+// data, and the end of stream talks to the channels, so both belong to whoever
+// owns them rather than to a pool thread. Runs on the loop, from run_completion.
+void DataProcessingDevice::doHousekeeping(ServiceRegistryRef ref)
+{
+  auto& context = ref.get<DataProcessorContext>();
+  auto& streamContext = ref.get<StreamContext>();
+  O2_SIGNPOST_ID_FROM_POINTER(dpid, device, &context);
+  auto& state = ref.get<DeviceState>();
+  auto& spec = ref.get<DeviceSpec const>();
+
+  if (state.streaming == StreamingState::Idle) {
+    return;
+  }
+
   DanglingContext danglingContext{ref};
 
   context.preDanglingCallbacks(danglingContext);
   if (state.lastActiveDataProcessor.load() == nullptr) {
     ref.get<CallbackService>().call<CallbackService::Id::Idle>();
   }
-  auto activity = ref.get<DataRelayer>().processDanglingInputs(context.expirationHandlers, ServiceRegistryRef{*context.registry}, true);
+  auto activity = ref.get<DataRelayer>().processDanglingInputs(context.expirationHandlers, ref, true);
   if (activity.expiredSlots > 0) {
     state.lastActiveDataProcessor = &context;
   }
@@ -1729,8 +1758,27 @@ void DataProcessingDevice::doRun(ServiceRegistryRef ref)
 
     bool shouldProcess = DataProcessingHelpers::hasOnlyGenerated(spec) == false;
 
-    while (DataProcessingDevice::tryDispatchComputation(ref, streamContext.completed) && shouldProcess) {
-      relayer.processDanglingInputs(context.expirationHandlers, ServiceRegistryRef{*context.registry}, false);
+    auto& decongestion = ref.get<DecongestionService>();
+    while (true) {
+      while (DataProcessingDevice::tryDispatchComputation(ref, streamContext.completed, true) && shouldProcess) {
+        relayer.processDanglingInputs(context.expirationHandlers, ref, false);
+      }
+      // No input can arrive anymore, so an ordered consumer must not wait for the timeslices it misses.
+      if (!shouldProcess || !decongestion.orderedCompletionPolicyActive) {
+        break;
+      }
+      auto& index = ref.get<TimesliceIndex>();
+      auto oldest = std::numeric_limits<int64_t>::max();
+      for (size_t si = 0; si < index.size(); si++) {
+        if (index.isValid(TimesliceSlot{si})) {
+          oldest = std::min(oldest, (int64_t)VariableContextHelpers::getTimeslice(index.getVariablesForSlot(TimesliceSlot{si})).value);
+        }
+      }
+      if (oldest == std::numeric_limits<int64_t>::max() || oldest <= decongestion.nextTimeslice) {
+        break;
+      }
+      DataProcessingHelpers::skipTimeslices(ref, std::exchange(decongestion.nextTimeslice, oldest), oldest);
+      index.rescan();
     }
 
     auto& timingInfo = ref.get<TimingInfo>();
@@ -1748,7 +1796,6 @@ void DataProcessingDevice::doRun(ServiceRegistryRef ref)
     EndOfStreamContext eosContext{ref, ref.get<DataAllocator>()};
 
     context.preEOSCallbacks(eosContext);
-    auto& streamContext = ref.get<StreamContext>();
     streamContext.preEOSCallbacks(eosContext);
     ref.get<CallbackService>().call<CallbackService::Id::EndOfStream>(eosContext);
     streamContext.postEOSCallbacks(eosContext);
@@ -1836,15 +1883,11 @@ auto forwardOnInsertion(ServiceRegistryRef& ref, std::span<fair::mq::MessagePtr>
     if (forwardedParts[fi].Size() == 0) {
       continue;
     }
-    ForwardChannelInfo info = proxy.getForwardChannelInfo(ChannelIndex{fi});
-    auto& parts = forwardedParts[fi];
-    if (info.policy == nullptr) {
-      O2_SIGNPOST_EVENT_EMIT_ERROR(forwarding, sid, "forwardInputs", "Forwarding to %{public}s %d has no policy.", info.name.c_str(), fi);
-      continue;
-    }
-    O2_SIGNPOST_EVENT_EMIT(forwarding, sid, "forwardInputs", "Forwarding to %{public}s %d", info.name.c_str(), fi);
-    info.policy->forward(parts, ChannelIndex{fi}, ref);
+    // Through the queue, like every other send: a pool thread may be draining
+    // it into this very channel, and two threads in one socket lose messages.
+    DataProcessingHelpers::queueOutbound(ref, forwardedParts[fi], {.kind = OutboundItem::Kind::Forward, .channel = ChannelIndex{fi}});
   }
+  DataProcessingHelpers::drainOutbound(ref);
   auto& asyncQueue = ref.get<AsyncQueue>();
   auto& decongestion = ref.get<DecongestionService>();
   O2_SIGNPOST_ID_GENERATE(aid, async_queue);
@@ -1885,15 +1928,21 @@ void DataProcessingDevice::handleData(ServiceRegistryRef ref, InputChannelInfo& 
     // we can reserve the upper limit
     results.reserve(parts.Size() / 2);
     size_t nTotalPayloads = 0;
+    bool hasInvalid = false;
 
-    auto insertInputInfo = [&results, &nTotalPayloads](size_t position, size_t length, InputType type, ChannelIndex index) {
+    auto insertInputInfo = [&results, &nTotalPayloads, &hasInvalid](size_t position, size_t length, InputType type, ChannelIndex index) {
       results.emplace_back(position, length, type, index);
+      hasInvalid |= type == InputType::Invalid;
       if (type != InputType::Invalid && length > 1) {
         nTotalPayloads += length - 1;
       }
     };
 
     for (size_t pi = 0; pi < parts.Size(); pi += 2) {
+      if (pi + 1 == parts.Size()) {
+        O2_SIGNPOST_EVENT_EMIT_ERROR(device, cid, "handle_data", "Header without payload at the end of the multipart");
+        return std::nullopt;
+      }
       auto* headerData = parts.At(pi)->GetData();
       auto sih = o2::header::get<SourceInfoHeader*>(headerData);
       auto dh = o2::header::get<DataHeader*>(headerData);
@@ -1942,6 +1991,11 @@ void DataProcessingDevice::handleData(ServiceRegistryRef ref, InputChannelInfo& 
       if (dh->splitPayloadParts > 0 && dh->splitPayloadParts == dh->splitPayloadIndex) {
         // this is indicating a sequence of payloads following the header
         // FIXME: we will probably also set the DataHeader version
+        if (pi + dh->splitPayloadParts >= parts.Size()) {
+          O2_SIGNPOST_EVENT_EMIT_ERROR(device, cid, "handle_data", "DataHeader::splitPayloadParts invalid");
+          insertInputInfo(pi, 0, InputType::Invalid, info.id);
+          continue;
+        }
         insertInputInfo(pi, dh->splitPayloadParts + 1, InputType::Data, info.id);
         pi += dh->splitPayloadParts - 1;
       } else {
@@ -1949,7 +2003,7 @@ void DataProcessingDevice::handleData(ServiceRegistryRef ref, InputChannelInfo& 
         // because we are guaranteed they are all the same.
         // If splitPayloadParts = 0, we assume that means there is only one (header, payload)
         // pair.
-        size_t finalSplitPayloadIndex = pi + (dh->splitPayloadParts > 0 ? dh->splitPayloadParts : 1) * 2;
+        size_t finalSplitPayloadIndex = pi + (dh->splitPayloadParts > 0 ? dh->splitPayloadParts : 1) * size_t{2};
         if (finalSplitPayloadIndex > parts.Size()) {
           O2_SIGNPOST_EVENT_EMIT_ERROR(device, cid, "handle_data", "DataHeader::splitPayloadParts invalid");
           insertInputInfo(pi, 0, InputType::Invalid, info.id);
@@ -1957,11 +2011,20 @@ void DataProcessingDevice::handleData(ServiceRegistryRef ref, InputChannelInfo& 
         }
         insertInputInfo(pi, 2, InputType::Data, info.id);
         for (; pi + 2 < finalSplitPayloadIndex; pi += 2) {
+          // Relay and the views read every header of the block: they must all be the same kind.
+          auto* partHeader = parts.At(pi + 2)->GetData();
+          auto* pdh = o2::header::get<DataHeader*>(partHeader);
+          if (!pdh || pdh->splitPayloadParts != dh->splitPayloadParts || pdh->splitPayloadIndex == pdh->splitPayloadParts || !o2::header::get<DataProcessingHeader*>(partHeader)) {
+            O2_SIGNPOST_EVENT_EMIT_ERROR(device, cid, "handle_data", "DataHeader of split part %zu inconsistent with the first one", pi + 2);
+            insertInputInfo(pi + 2, 0, InputType::Invalid, info.id);
+            continue;
+          }
           insertInputInfo(pi + 2, 2, InputType::Data, info.id);
         }
       }
     }
-    if (results.size() + nTotalPayloads != parts.Size()) {
+    // An Invalid entry counts one for two messages, so it could offset a miscount elsewhere.
+    if (hasInvalid || results.size() + nTotalPayloads != parts.Size()) {
       O2_SIGNPOST_EVENT_EMIT_ERROR(device, cid, "handle_data", "inconsistent number of inputs extracted. %zu vs parts (%zu)", results.size() + nTotalPayloads, parts.Size());
       return std::nullopt;
     }
@@ -2016,7 +2079,13 @@ void DataProcessingDevice::handleData(ServiceRegistryRef ref, InputChannelInfo& 
             nPayloadsPerHeader = 1;
             ii += (nMessages / 2) - 1;
           }
-          auto onDrop = [ref](TimesliceSlot slot, std::vector<std::span<fair::mq::MessagePtr>>& dropped, TimesliceIndex::OldestOutputInfo oldestOutputInfo) {
+          // Once one waits, so do those after it: the relayer may have room
+          // again by the time we get to them, and they would overtake it.
+          if (hasBackpressure) {
+            break;
+          }
+
+          auto onDrop = [ref](TimesliceSlot slot, SlotArena& dropped, TimesliceIndex::OldestOutputInfo oldestOutputInfo) {
             O2_SIGNPOST_ID_GENERATE(cid, async_queue);
             O2_SIGNPOST_EVENT_EMIT(async_queue, cid, "onDrop", "Dropping message from slot %zu. Forwarding as needed. Timeslice %zu",
                                    slot.index, oldestOutputInfo.timeslice.value);
@@ -2115,6 +2184,11 @@ void DataProcessingDevice::handleData(ServiceRegistryRef ref, InputChannelInfo& 
     }
     auto it = std::remove_if(parts.fParts.begin(), parts.fParts.end(), [](auto& msg) -> bool { return msg.get() == nullptr; });
     parts.fParts.erase(it, parts.end());
+    // Once completed with nothing left to relay, the channel no longer holds back the oldest possible input.
+    if (info.channelType == ChannelAccountingType::DPL && info.state == InputChannelState::Completed && parts.Size() == 0) {
+      auto& context = ref.get<DataProcessorContext>();
+      context.domainInfoUpdatedCallback(ref, info.oldestForChannel.value, info.id);
+    }
     if (parts.fParts.size()) {
       LOG(debug) << parts.fParts.size() << " messages backpressured";
     }
@@ -2131,6 +2205,7 @@ void DataProcessingDevice::handleData(ServiceRegistryRef ref, InputChannelInfo& 
   auto inputTypes = getInputTypes();
   if (bool(inputTypes) == false) {
     reportError("Parts should come in couples. Dropping it.");
+    info.parts.fParts.clear();
     return;
   }
   handleValidMessages(*inputTypes);
@@ -2186,7 +2261,7 @@ void update_maximum(std::atomic<T>& maximum_value, T const& value) noexcept
 }
 } // namespace
 
-bool DataProcessingDevice::tryDispatchComputation(ServiceRegistryRef ref, std::vector<DataRelayer::RecordAction>& completed)
+bool DataProcessingDevice::tryDispatchComputation(ServiceRegistryRef ref, std::vector<DataRelayer::RecordAction>& completed, bool drainingAtEndOfStream)
 {
   auto& context = ref.get<DataProcessorContext>();
   LOGP(debug, "DataProcessingDevice::tryDispatchComputation");
@@ -2194,21 +2269,39 @@ bool DataProcessingDevice::tryDispatchComputation(ServiceRegistryRef ref, std::v
   // want to support multithreaded dispatching of operations, I can simply
   // move these to some thread local store and the rest of the lambdas
   // should work just fine.
-  std::vector<std::span<fair::mq::MessagePtr>> currentSetOfInputs;
-  std::vector<std::vector<fair::mq::MessagePtr>> ownedInputs;
+  SlotArena currentSetOfInputs;
+  TimesliceId dispatching{TimesliceId::INVALID};
 
   //
-  auto getInputSpan = [ref, &currentSetOfInputs, &ownedInputs](TimesliceSlot slot, bool consume = true) {
+  auto getInputSpan = [ref, &currentSetOfInputs, &dispatching](TimesliceSlot slot, CompletionPolicy::CompletionOp op, uint64_t timeslice) {
     auto& relayer = ref.get<DataRelayer>();
-    if (consume) {
-      ownedInputs = relayer.consumeAllInputsForTimeslice(slot);
-    } else {
-      ownedInputs = relayer.consumeExistingInputsForTimeslice(slot);
-    }
-    currentSetOfInputs.resize(ownedInputs.size());
-    for (size_t i = 0; i < ownedInputs.size(); ++i) {
-      currentSetOfInputs[i] = std::span(ownedInputs[i]);
-    }
+    auto& queue = ref.get<DataProcessorContext>().completedSlots;
+    // The relayer hands the arena over and it goes through the queue, which is
+    // how a task will eventually reach another thread. For now it is pushed and
+    // popped in the same breath, so the queue is never more than one deep and
+    // cannot refuse: getReadyToProcess() clears the slot's dirty flag, so an
+    // action declared ready and then not completed would simply be lost.
+    // Batching has to answer that before this can run deeper.
+    // Before the slot is freed: the loop must never see it free and this unset.
+    ref.get<TimesliceIndex>().markAsDispatching({timeslice}, std::exchange(dispatching, {timeslice}));
+    auto arena = relayer.completeSlot(slot, op);
+    CompletedSlot what{.slot = slot,
+                       .op = op,
+                       .timeslice = timeslice,
+                       .oldestPossibleOutput = relayer.getOldestPossibleOutput().timeslice.value};
+    // Held until we return, which is all the round trip below needs: what
+    // follows only builds the accessors.
+    std::scoped_lock roundTrip(ref.get<DataProcessorContext>().completedSlotsMutex);
+    bool queued = queue.push(arena, what);
+    assert(queued);
+    CompletedSlot taken{};
+    bool got = queue.pop(taken);
+    assert(got);
+    // While the task runs here, we take the arena straight back out and return
+    // the index at once; when tasks run elsewhere, the index is what the worker
+    // carries and it goes back when the task finishes.
+    currentSetOfInputs = std::move(queue.arena(taken.arena));
+    queue.release(taken.arena);
     // Convert raw message indices directly to a DataRef in O(1).
     // Used both by the sequential PartIterator and as the fallback for positional access.
     auto indicesGetter = [&currentSetOfInputs](size_t i, DataRefIndices indices) -> DataRef {
@@ -2246,7 +2339,7 @@ bool DataProcessingDevice::tryDispatchComputation(ServiceRegistryRef ref, std::v
       }
       return msgs[current.payloadIdx].get();
     };
-    return InputSpan{nofPartsGetter, refCountGetter, indicesGetter, nextIndicesGetter, payloadGetter, currentSetOfInputs.size()};
+    return InputSpan{nofPartsGetter, refCountGetter, indicesGetter, nextIndicesGetter, payloadGetter, currentSetOfInputs.numInputs()};
   };
 
   auto markInputsAsDone = [ref](TimesliceSlot slot) -> void {
@@ -2288,8 +2381,8 @@ bool DataProcessingDevice::tryDispatchComputation(ServiceRegistryRef ref, std::v
   // to avoid double counting them.
   // This was actually the easiest solution we could find for
   // O2-646.
-  auto cleanTimers = [&currentSetOfInputs, &ownedInputs](TimesliceSlot slot, InputRecord& record) {
-    assert(record.size() == currentSetOfInputs.size());
+  auto cleanTimers = [&currentSetOfInputs](TimesliceSlot slot, InputRecord& record) {
+    assert(record.size() == currentSetOfInputs.numInputs());
     for (size_t ii = 0, ie = record.size(); ii < ie; ++ii) {
       // assuming that for timer inputs we do have exactly one PartRef object
       // in the MessageSet, multiple PartRef Objects are only possible for either
@@ -2301,10 +2394,9 @@ bool DataProcessingDevice::tryDispatchComputation(ServiceRegistryRef ref, std::v
       if (input.header == nullptr) {
         continue;
       }
-      // For the consume=false (Process) path, ownedInputs holds the actual
-      // message vectors and the span points into them.
-      ownedInputs[ii].clear();
-      currentSetOfInputs[ii] = {};
+      // dropInput() rather than clearInput(): the latter compacts the arena,
+      // which would move every later cell out from under the record.
+      currentSetOfInputs.dropInput(ii);
     }
   };
 
@@ -2435,19 +2527,17 @@ bool DataProcessingDevice::tryDispatchComputation(ServiceRegistryRef ref, std::v
       continue;
     }
 
-    bool shouldConsume = action.op == CompletionPolicy::CompletionOp::Consume ||
-                         action.op == CompletionPolicy::CompletionOp::Discard;
     prepareAllocatorForCurrentTimeSlice(TimesliceSlot{action.slot});
     if (action.op != CompletionPolicy::CompletionOp::Discard &&
         action.op != CompletionPolicy::CompletionOp::Wait &&
         action.op != CompletionPolicy::CompletionOp::Retry) {
       updateRunInformation(TimesliceSlot{action.slot});
     }
-    InputSpan span = getInputSpan(action.slot, shouldConsume);
+    InputSpan span = getInputSpan(action.slot, action.op, action.timeslice.value);
     auto& spec = ref.get<DeviceSpec const>();
     InputRecord record{spec.inputs,
                        span,
-                       ServiceRegistryRef{*context.registry}};
+                       ref};
     ProcessingContext processContext{record, ref, ref.get<DataAllocator>()};
     {
       // Notice this should be thread safe and reentrant
@@ -2617,10 +2707,11 @@ bool DataProcessingDevice::tryDispatchComputation(ServiceRegistryRef ref, std::v
     }
     O2_SIGNPOST_END(device, aid, "device", "Done processing action on slot %lu for action %{public}s", action.slot.index, fmt::format("{}", action.op).c_str());
   }
+  ref.get<TimesliceIndex>().markAsDispatching({TimesliceId::INVALID}, dispatching);
   O2_SIGNPOST_END(device, sid, "device", "Start processing ready actions");
 
   // We now broadcast the end of stream if it was requested
-  if (state.streaming == StreamingState::EndOfStreaming) {
+  if (state.streaming == StreamingState::EndOfStreaming && !drainingAtEndOfStream) {
     LOGP(detail, "Broadcasting end of stream");
     for (auto& channel : spec.outputChannels) {
       DataProcessingHelpers::sendEndOfStream(ref, channel);

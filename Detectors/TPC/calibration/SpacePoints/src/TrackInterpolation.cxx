@@ -466,10 +466,12 @@ void TrackInterpolation::process()
   LOGP(info, "Could process {} tracks successfully ({} rejected in refits, {} in propagation, {} as loopers), {} residuals were rejected, {} accepted",
        mTrackData.size(), mNRejRefit, mNRejProp, mNRejLoop, mRejectedResiduals, mClRes.size());
   if (mParams->keepClustersOnPropFail) {
-    LOGP(info, "keepClustersOnPropFail: {} tracks kept after a propagation failure, {} position-only TPC clusters stored", mNPosOnlyTracks, mNPosOnlyClusters);
+    LOGP(info, "keepClustersOnPropFail: {} tracks kept after a propagation failure, {} position-only TPC clusters stored, {} clusters with a residual or reference outside the packing range",
+         mNPosOnlyTracks, mNPosOnlyClusters, mNPosOnlyOutOfRange);
   }
   mNPosOnlyTracks = 0;
   mNPosOnlyClusters = 0;
+  mNPosOnlyOutOfRange = 0;
   mRejectedResiduals = 0;
   mNRejRefit = 0;
   mNRejProp = 0;
@@ -478,7 +480,7 @@ void TrackInterpolation::process()
 
 namespace
 {
-/// TPC cluster stored without a reference track (scdcalib.keepClustersOnPropFail), see UnbinnedResid::isPositionOnly
+/// TPC cluster stored without a residual (scdcalib.keepClustersOnPropFail), see UnbinnedResid::isPositionOnly
 struct PositionOnlyCluster {
   float y, z;
   unsigned char sec, row, flags;
@@ -737,18 +739,20 @@ void TrackInterpolation::interpolateTrack(int iSeed)
     int iRow = 0;
     // keepClustersOnPropFail: store the position-only clusters in row order between the residuals
     size_t iPosOnly = 0;
+    auto storePosOnly = [&](const PositionOnlyCluster& pc, bool rejected) {
+      if (std::abs(pc.y) < param::MaxY && std::abs(pc.z) < param::MaxZ) {
+        mClRes.emplace_back(0.f, 0.f, 0.f, pc.y, pc.z, pc.row, pc.sec, pc.flags, rejected);
+        mClRes.back().tgSlp = UnbinnedResid::TgSlpPositionOnly;
+        mDetInfoRes.emplace_back().setTPC(mCacheDEDX[pc.row].first, mCacheDEDX[pc.row].second); // qtot, qmax
+        ++nClValidated;
+        ++mNPosOnlyClusters;
+      } else {
+        ++mRejectedResiduals;
+      }
+    };
     auto flushPosOnly = [&](int rowLimit) {
       for (; iPosOnly < posOnly.size() && posOnly[iPosOnly].row < rowLimit; ++iPosOnly) {
-        const auto& pc = posOnly[iPosOnly];
-        if (std::abs(pc.y) < param::MaxY && std::abs(pc.z) < param::MaxZ) {
-          mClRes.emplace_back(0.f, 0.f, 0.f, pc.y, pc.z, pc.row, pc.sec, pc.flags, false);
-          mClRes.back().tgSlp = UnbinnedResid::TgSlpPositionOnly;
-          mDetInfoRes.emplace_back().setTPC(mCacheDEDX[pc.row].first, mCacheDEDX[pc.row].second); // qtot, qmax
-          ++nClValidated;
-          ++mNPosOnlyClusters;
-        } else {
-          ++mRejectedResiduals;
-        }
+        storePosOnly(posOnly[iPosOnly], false);
       }
     };
     for (unsigned int iCl = 0; iCl < clusterResiduals.size(); ++iCl) {
@@ -768,10 +772,14 @@ void TrackInterpolation::interpolateTrack(int iSeed)
       // scdcalib.clampTgSlp: keep a cluster whose |tan(phi)| exceeds the packing range, with tgSlp saturated, instead of dropping it
       const bool tgPhiOK = (std::abs(tgPhi) < param::MaxTgSlp) || mParams->clampTgSlp;
       const float tgPhiStore = std::clamp(tgPhi, -param::MaxTgSlp, param::MaxTgSlp);
-      if ((std::abs(dy) < param::MaxResid) && (std::abs(dz) < param::MaxResid) && (std::abs(y) < param::MaxY) && (std::abs(z) < param::MaxZ) && tgPhiOK) {
+      const bool inRange = (std::abs(dy) < param::MaxResid) && (std::abs(dz) < param::MaxResid) && (std::abs(y) < param::MaxY) && (std::abs(z) < param::MaxZ);
+      if (inRange && tgPhiOK) {
         mClRes.emplace_back(dy, dz, tgPhiStore, y, z, iRow, sec, flags, rej);
         mDetInfoRes.emplace_back().setTPC(mCacheDEDX[iRow].first, mCacheDEDX[iRow].second); // qtot, qmax
         ++nClValidated;
+      } else if (!inRange && mParams->keepClustersOnPropFail) { // the residual or the reference does not fit its packing range
+        storePosOnly({y + dy, z + dz, sec, static_cast<unsigned char>(iRow), static_cast<unsigned char>(flags)}, rej);
+        ++mNPosOnlyOutOfRange;
       } else {
         ++mRejectedResiduals;
       }
@@ -1115,24 +1123,25 @@ void TrackInterpolation::extrapolateTrack(int iSeed)
   trackData.filterFlag = mParams->skipOutlierFiltering ? -1 : ((mParams->keepClustersOnPropFail && clusterResiduals.empty()) ? int8_t(0x1) : validateTrack(trackData, mTrackValidation, clusterResiduals, false));
   if (trackData.filterFlag <= 0 || mParams->writeUnfiltered) {
     int nClValidated = 0, iRow = 0;
-    unsigned int iCl = 0;
     // keepClustersOnPropFail: store the position-only clusters in row order between the residuals
     size_t iPosOnly = 0;
-    auto flushPosOnly = [&](int rowLimit) {
-      for (; iPosOnly < posOnly.size() && posOnly[iPosOnly].row < rowLimit; ++iPosOnly) {
-        const auto& pc = posOnly[iPosOnly];
-        if (std::abs(pc.y) < param::MaxY && std::abs(pc.z) < param::MaxZ) {
-          mClRes.emplace_back(0.f, 0.f, 0.f, pc.y, pc.z, pc.row, pc.sec, pc.flags, false);
-          mClRes.back().tgSlp = UnbinnedResid::TgSlpPositionOnly;
-          mDetInfoRes.emplace_back().setTPC(mCacheDEDX[pc.row].first, mCacheDEDX[pc.row].second); // qtot, qmax
-          ++nClValidated;
-          ++mNPosOnlyClusters;
-        } else {
-          ++mRejectedResiduals;
-        }
+    auto storePosOnly = [&](const PositionOnlyCluster& pc, bool rejected) {
+      if (std::abs(pc.y) < param::MaxY && std::abs(pc.z) < param::MaxZ) {
+        mClRes.emplace_back(0.f, 0.f, 0.f, pc.y, pc.z, pc.row, pc.sec, pc.flags, rejected);
+        mClRes.back().tgSlp = UnbinnedResid::TgSlpPositionOnly;
+        mDetInfoRes.emplace_back().setTPC(mCacheDEDX[pc.row].first, mCacheDEDX[pc.row].second); // qtot, qmax
+        ++nClValidated;
+        ++mNPosOnlyClusters;
+      } else {
+        ++mRejectedResiduals;
       }
     };
-    for (iCl = 0; iCl < clusterResiduals.size(); ++iCl) {
+    auto flushPosOnly = [&](int rowLimit) {
+      for (; iPosOnly < posOnly.size() && posOnly[iPosOnly].row < rowLimit; ++iPosOnly) {
+        storePosOnly(posOnly[iPosOnly], false);
+      }
+    };
+    for (unsigned int iCl = 0; iCl < clusterResiduals.size(); ++iCl) {
       iRow += clusterResiduals[iCl].dRow;
       flushPosOnly(iRow);
       if (iRow >= param::NPadRows) { // RS why do we need this?
@@ -1151,10 +1160,14 @@ void TrackInterpolation::extrapolateTrack(int iSeed)
       // scdcalib.clampTgSlp: keep a cluster whose |tan(phi)| exceeds the packing range, with tgSlp saturated, instead of dropping it
       const bool tgPhiOK = (std::abs(tgPhi) < param::MaxTgSlp) || mParams->clampTgSlp;
       const float tgPhiStore = std::clamp(tgPhi, -param::MaxTgSlp, param::MaxTgSlp);
-      if ((std::abs(dy) < param::MaxResid) && (std::abs(dz) < param::MaxResid) && (std::abs(y) < param::MaxY) && (std::abs(z) < param::MaxZ) && tgPhiOK) {
+      const bool inRange = (std::abs(dy) < param::MaxResid) && (std::abs(dz) < param::MaxResid) && (std::abs(y) < param::MaxY) && (std::abs(z) < param::MaxZ);
+      if (inRange && tgPhiOK) {
         mClRes.emplace_back(dy, dz, tgPhiStore, y, z, iRow, clusterResiduals[iCl].sec, flags, rej);
         mDetInfoRes.emplace_back().setTPC(mCacheDEDX[iRow].first, mCacheDEDX[iRow].second); // qtot, qmax
         ++nClValidated;
+      } else if (!inRange && mParams->keepClustersOnPropFail) { // the residual or the reference does not fit its packing range
+        storePosOnly({y + dy, z + dz, clusterResiduals[iCl].sec, static_cast<unsigned char>(iRow), static_cast<unsigned char>(flags)}, rej);
+        ++mNPosOnlyOutOfRange;
       } else {
         ++mRejectedResiduals;
       }
@@ -1215,7 +1228,6 @@ void TrackInterpolation::extrapolateTrack(int iSeed)
           float tgPhi = trkWork.getSnp() / std::sqrt((1.f - trkWork.getSnp()) * (1.f + trkWork.getSnp()));
           auto dy = trkltTRDYZ[0] - trkWork.getY();
           auto dz = trkltTRDYZ[1] - trkWork.getZ();
-          const auto sec = clusterResiduals[iCl].sec;
           if ((std::abs(dy) < param::MaxResid) && (std::abs(dz) < param::MaxResid) && (std::abs(trkWork.getY()) < param::MaxY) && (std::abs(trkWork.getZ()) < param::MaxZ) && (std::abs(tgPhi) < param::MaxTgSlp)) {
             mClRes.emplace_back(dy, dz, tgPhi, trkWork.getY(), trkWork.getZ(), 160 + iLayer, o2::math_utils::angle2Sector(trkWork.getAlpha()), (short)res);
             mDetInfoRes.emplace_back().setTRD(trkl64.getQ0(), trkl64.getQ1(), trkl64.getQ2(), trklCalib.getDy()); // q0,q1,q2,slope

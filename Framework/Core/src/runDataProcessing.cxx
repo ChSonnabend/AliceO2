@@ -1105,6 +1105,7 @@ int doChild(int argc, char** argv, ServiceRegistry& serviceRegistry,
     serviceRef.registerService(ServiceRegistryHelpers::handleForService<ComputingQuotaEvaluator>(quotaEvaluator.get()));
 
     deviceContext = std::make_unique<DeviceContext>(DeviceContext{.processingPolicies = processingPolicies});
+    deviceContext->outbound = std::make_unique<OutboundQueue>(outboundQueueCapacity());
     serviceRef.registerService(ServiceRegistryHelpers::handleForService<DeviceSpec const>(&spec));
     serviceRef.registerService(ServiceRegistryHelpers::handleForService<RunningWorkflowInfo const>(&runningWorkflow));
     serviceRef.registerService(ServiceRegistryHelpers::handleForService<DeviceContext>(deviceContext.get()));
@@ -1261,6 +1262,13 @@ std::vector<std::regex> getDumpableMetrics()
   dumpableMetrics.emplace_back("^device_state.*");
   dumpableMetrics.emplace_back("^total_wall_time_ms$");
   dumpableMetrics.emplace_back("^ccdb-.*$");
+  dumpableMetrics.emplace_back("^dropped_(computations|incoming_messages)$");
+  dumpableMetrics.emplace_back("^(consumed-timeframes|performed_computations)$");
+  dumpableMetrics.emplace_back("^timeslices-(started|expired|done)$");
+  dumpableMetrics.emplace_back("^available_managed_shm_.*$");
+  dumpableMetrics.emplace_back("^shm-offer-bytes-consumed$");
+  dumpableMetrics.emplace_back("^resources-(missing|insufficient|satisfactory)$");
+  dumpableMetrics.emplace_back("^total_bytes_(in|out)$");
   return dumpableMetrics;
 }
 

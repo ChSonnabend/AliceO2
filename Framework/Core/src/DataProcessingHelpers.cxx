@@ -9,6 +9,9 @@
 // granted to it by virtue of its status as an Intergovernmental Organization
 // or submit itself to any jurisdiction.
 #include "Framework/DataProcessingHelpers.h"
+#include <cassert>
+#include <mutex>
+#include "Framework/DataSender.h"
 #include "Framework/SourceInfoHeader.h"
 #include "Framework/DomainInfoHeader.h"
 #include "Framework/ChannelSpec.h"
@@ -62,11 +65,96 @@ void DataProcessingHelpers::sendEndOfStream(ServiceRegistryRef const& ref, Outpu
   // exposing it to the user in the first place.
   parts.AddPart(std::move(header));
   parts.AddPart(std::move(payload));
-  device->Send(parts, channel.name, 0);
+  // Through the queue like everything else: sent directly, from a pool thread,
+  // it went out alongside the loop's sends on the same channel.
+  auto& channels = ref.get<DeviceSpec const>().outputChannels;
+  queueOutbound(ref, parts, {.kind = OutboundItem::Kind::EndOfStream, .channel = {(int)(&channel - channels.data())}});
+  drainOutbound(ref);
   LOGP(info, "Sending end-of-stream message to channel {}", channel.name);
 }
 
-void doSendOldestPossibleTimeframe(ServiceRegistryRef ref, fair::mq::TransportFactory* transport, ChannelIndex index, SendingPolicy::SendingCallback const& callback, size_t timeslice)
+namespace
+{
+/// The device's outbound queue, looked up with the device salt rather than
+/// whichever salt the caller happens to hold.
+///
+/// A plain ref.get<DeviceContext>() from a stream works, but on the way it
+/// caches the service into that stream's slice of the registry, and the
+/// registry only probes MAX_DISTANCE entries from a bucket before giving up.
+/// One more per-stream entry is enough to push a neighbour over: with a thread
+/// pool enabled it was data-allocator which then failed to register at all.
+OutboundQueue& outboundFor(ServiceRegistryRef ref)
+{
+  auto* deviceRef = ServiceRegistryRef::globalDeviceRef();
+  if (deviceRef != nullptr) {
+    return *deviceRef->get<DeviceContext>().outbound;
+  }
+  // Not set outside a real device, e.g. in tests which drive the helpers
+  // directly. Then the caller's own salt is all there is.
+  return *ref.get<DeviceContext>().outbound;
+}
+
+// Held to push to the outbound queue and to drain it. With a thread pool several
+// streams forward and send at once: only one of them may drain at a time, or two
+// would pop consecutive items and the later could go out first. Recursive because
+// a push which finds the queue full drains it.
+std::recursive_mutex outboundMutex;
+} // namespace
+
+void DataProcessingHelpers::queueOutbound(ServiceRegistryRef ref, fair::mq::Parts& parts, OutboundItem what)
+{
+  auto& outbound = outboundFor(ref);
+  std::scoped_lock lock(outboundMutex);
+  if (!outbound.push(parts, what)) {
+    // Draining is what makes room, and we are the thread which drains, so there
+    // is nothing to wait for.
+    drainOutbound(ref);
+    bool queued = outbound.push(parts, what);
+    assert(queued);
+  }
+}
+
+// Hand whatever is queued to the channels, in the order it was queued. Sends
+// block only once FairMQ's own outgoing buffer is full, which is genuine
+// backpressure and is what happens today with the sends written inline.
+void DataProcessingHelpers::drainOutbound(ServiceRegistryRef ref)
+{
+  std::scoped_lock lock(outboundMutex);
+  auto& proxy = ref.get<FairMQDeviceProxy>();
+  auto& outbound = outboundFor(ref);
+  O2_SIGNPOST_ID_GENERATE(sid, forwarding);
+  OutboundItem item{};
+  while (outbound.pop(item)) {
+    switch (item.kind) {
+      case OutboundItem::Kind::Forward: {
+        ForwardChannelInfo info = proxy.getForwardChannelInfo(item.channel);
+        if (info.policy == nullptr) {
+          O2_SIGNPOST_EVENT_EMIT_ERROR(forwarding, sid, "drainOutbound", "Forwarding to %{public}s %d has no policy.", info.name.c_str(), item.channel.value);
+          break;
+        }
+        O2_SIGNPOST_EVENT_EMIT(forwarding, sid, "drainOutbound", "Forwarding to %{public}s %d", info.name.c_str(), item.channel.value);
+        info.policy->forward(outbound.parts(item.parts), item.channel, ref);
+      } break;
+      case OutboundItem::Kind::Send:
+        ref.get<DataSender>().send(outbound.parts(item.parts), item.channel);
+        break;
+      case OutboundItem::Kind::OldestPossibleOutput: {
+        auto& info = proxy.getOutputChannelInfo(item.channel);
+        info.policy->send(outbound.parts(item.parts), item.channel, ref);
+      } break;
+      case OutboundItem::Kind::OldestPossibleForward: {
+        auto& info = proxy.getForwardChannelInfo(item.channel);
+        info.policy->forward(outbound.parts(item.parts), item.channel, ref);
+      } break;
+      case OutboundItem::Kind::EndOfStream:
+        ref.get<RawDeviceService>().device()->Send(outbound.parts(item.parts), ref.get<DeviceSpec const>().outputChannels[item.channel.value].name, 0);
+        break;
+    }
+    outbound.release(item.parts);
+  }
+}
+
+void doSendOldestPossibleTimeframe(ServiceRegistryRef ref, fair::mq::TransportFactory* transport, ChannelIndex index, OutboundItem::Kind kind, size_t timeslice)
 {
   fair::mq::Parts parts;
   fair::mq::MessagePtr payload(transport->CreateMessage());
@@ -79,7 +167,13 @@ void doSendOldestPossibleTimeframe(ServiceRegistryRef ref, fair::mq::TransportFa
   parts.AddPart(std::move(header));
   parts.AddPart(std::move(payload));
 
-  callback(parts, index, ref);
+  // Queued rather than sent, so it cannot overtake the data it describes: what
+  // went out before it stays before it.
+  DataProcessingHelpers::queueOutbound(ref, parts, {.kind = kind, .channel = index, .oldestPossibleTimeslice = timeslice});
+  // Drained here rather than left for the loop: this is called from a dozen
+  // places, several of them on paths which end the run, and one which forgot to
+  // drain would hold back a timeslice announcement with nothing to force it out.
+  DataProcessingHelpers::drainOutbound(ref);
 }
 
 bool DataProcessingHelpers::sendOldestPossibleTimeframe(ServiceRegistryRef const& ref, ForwardChannelInfo const& info, ForwardChannelState& state, size_t timeslice)
@@ -87,10 +181,13 @@ bool DataProcessingHelpers::sendOldestPossibleTimeframe(ServiceRegistryRef const
   if (ref.get<DecongestionService>().suppressDomainInfo) {
     return false;
   }
+  // Checked and set under the lock which orders the queue: the loop and a pool
+  // thread can both get here, and must neither both send nor send out of order.
+  std::scoped_lock lock(outboundMutex);
   if (state.oldestForChannel.value >= timeslice) {
     return false;
   }
-  doSendOldestPossibleTimeframe(ref, info.channel.Transport(), info.index, info.policy->forward, timeslice);
+  doSendOldestPossibleTimeframe(ref, info.channel.Transport(), info.index, OutboundItem::Kind::OldestPossibleForward, timeslice);
   state.oldestForChannel = {timeslice};
   return true;
 }
@@ -100,10 +197,11 @@ bool DataProcessingHelpers::sendOldestPossibleTimeframe(ServiceRegistryRef const
   if (ref.get<DecongestionService>().suppressDomainInfo) {
     return false;
   }
+  std::scoped_lock lock(outboundMutex);
   if (state.oldestForChannel.value >= timeslice) {
     return false;
   }
-  doSendOldestPossibleTimeframe(ref, info.channel.Transport(), info.index, info.policy->send, timeslice);
+  doSendOldestPossibleTimeframe(ref, info.channel.Transport(), info.index, OutboundItem::Kind::OldestPossibleOutput, timeslice);
   state.oldestForChannel = {timeslice};
   return true;
 }
@@ -115,6 +213,44 @@ void DataProcessingHelpers::broadcastOldestPossibleTimeslice(ServiceRegistryRef 
     auto& info = proxy.getOutputChannelInfo({ci});
     auto& state = proxy.getOutputChannelState({ci});
     sendOldestPossibleTimeframe(ref, info, state, timeslice);
+  }
+}
+
+namespace
+{
+void reportDroppedTimeslices(ServiceRegistryRef const& ref, int64_t timeslice)
+{
+  O2_SIGNPOST_ID_GENERATE(sid, device);
+  if (ref.get<DeviceState>().transitionHandling != TransitionHandlingState::NoTransition && DefaultsHelpers::onlineDeploymentMode()) {
+    O2_SIGNPOST_EVENT_EMIT_WARN(device, sid, "oldest_possible_timeslice", "Stop transition requested. Some Lifetime::Timeframe data got dropped starting at %" PRIi64, timeslice);
+  } else {
+    O2_SIGNPOST_EVENT_EMIT_CRITICAL(device, sid, "oldest_possible_timeslice", "Some Lifetime::Timeframe data got dropped starting at %" PRIi64, timeslice);
+  }
+}
+} // namespace
+
+void DataProcessingHelpers::skipTimeslices(ServiceRegistryRef const& ref, int64_t from, int64_t to)
+{
+  // Behind time pipelined sources (DeviceSpec::upstreamSourceLanes) the timeslices of a lane which ended are
+  // skipped too, without any loss: report a gap only once a later timeslice of the same lane is consumed.
+  auto& gaps = ref.get<DecongestionService>().pendingGaps;
+  auto lanes = (int64_t)gaps.size();
+  if (lanes <= 1) {
+    reportDroppedTimeslices(ref, from);
+    return;
+  }
+  O2_SIGNPOST_ID_GENERATE(sid, device);
+  O2_SIGNPOST_EVENT_EMIT(device, sid, "oldest_possible_timeslice", "Skipping timeslices from %" PRIi64 " to %" PRIi64 ", dropped if their lane goes on", from, to);
+  for (auto t = from; t < std::min(to, from + lanes); t++) {
+    gaps[t % lanes] = gaps[t % lanes] < 0 ? t : gaps[t % lanes];
+  }
+}
+
+void DataProcessingHelpers::consumeTimeslice(ServiceRegistryRef const& ref, int64_t timeslice)
+{
+  auto& gaps = ref.get<DecongestionService>().pendingGaps;
+  if (gaps.size() > 1 && gaps[timeslice % gaps.size()] >= 0) {
+    reportDroppedTimeslices(ref, std::exchange(gaps[timeslice % gaps.size()], -1));
   }
 }
 
@@ -228,7 +364,7 @@ TransitionHandlingState DataProcessingHelpers::updateStateTransition(ServiceRegi
   }
 }
 
-void DataProcessingHelpers::routeForwardedMessages(FairMQDeviceProxy& proxy, std::span<fair::mq::MessagePtr>& messages, std::vector<fair::mq::Parts>& forwardedParts,
+void DataProcessingHelpers::routeForwardedMessages(FairMQDeviceProxy& proxy, std::span<fair::mq::MessagePtr> messages, std::vector<fair::mq::Parts>& forwardedParts,
                                                    const bool copyByDefault, bool consume)
 {
   O2_SIGNPOST_ID_GENERATE(sid, forwarding);
@@ -267,19 +403,23 @@ void DataProcessingHelpers::routeForwardedMessages(FairMQDeviceProxy& proxy, std
       continue;
     }
 
-    // At least one payload.
-    auto& payload = messages[pi + 1];
     // Calculate the number of messages which should be handled together
     // all in one go.
     size_t numberOfMessages = 0;
     if (dh->splitPayloadParts > 0 && dh->splitPayloadParts == dh->splitPayloadIndex) {
       // Sequence of (header, payload[0], ... , payload[splitPayloadParts - 1]) pairs belonging together.
-      numberOfMessages = dh->splitPayloadParts + 1; // one is for the header
+      numberOfMessages = size_t{dh->splitPayloadParts} + 1; // one is for the header
     } else {
       // Sequence of splitPayloadParts (header, payload) pairs belonging together.
       // In case splitPayloadParts = 0, we consider this as a single message pair
-      numberOfMessages = (dh->splitPayloadParts > 0 ? dh->splitPayloadParts : 1) * 2;
+      numberOfMessages = (dh->splitPayloadParts > 0 ? dh->splitPayloadParts : 1) * size_t{2};
     }
+    if (numberOfMessages > messages.size() - pi) {
+      LOGP(error, "DataHeader::splitPayloadParts {} does not fit in the {} messages left", dh->splitPayloadParts, messages.size() - pi);
+      break;
+    }
+    // At least one payload.
+    auto& payload = messages[pi + 1];
 
     if (payload.get() == nullptr && consume == true) {
       // If the payload is not there, it means we already
@@ -338,7 +478,7 @@ void DataProcessingHelpers::routeForwardedMessages(FairMQDeviceProxy& proxy, std
   }
 }
 
-void DataProcessingHelpers::cleanForwardedMessages(std::span<fair::mq::MessagePtr>& messages, bool consume)
+void DataProcessingHelpers::cleanForwardedMessages(std::span<fair::mq::MessagePtr> messages, bool consume)
 {
   size_t pi = 0;
   while (pi < messages.size()) {
@@ -366,19 +506,23 @@ void DataProcessingHelpers::cleanForwardedMessages(std::span<fair::mq::MessagePt
       continue;
     }
 
-    // At least one payload.
-    auto& payload = messages[pi + 1];
     // Calculate the number of messages which should be handled together
     // all in one go.
     size_t numberOfMessages = 0;
     if (dh->splitPayloadParts > 0 && dh->splitPayloadParts == dh->splitPayloadIndex) {
       // Sequence of (header, payload[0], ... , payload[splitPayloadParts - 1]) pairs belonging together.
-      numberOfMessages = dh->splitPayloadParts + 1; // one is for the header
+      numberOfMessages = size_t{dh->splitPayloadParts} + 1; // one is for the header
     } else {
       // Sequence of splitPayloadParts (header, payload) pairs belonging together.
       // In case splitPayloadParts = 0, we consider this as a single message pair
-      numberOfMessages = (dh->splitPayloadParts > 0 ? dh->splitPayloadParts : 1) * 2;
+      numberOfMessages = (dh->splitPayloadParts > 0 ? dh->splitPayloadParts : 1) * size_t{2};
     }
+    if (numberOfMessages > messages.size() - pi) {
+      LOGP(error, "DataHeader::splitPayloadParts {} does not fit in the {} messages left", dh->splitPayloadParts, messages.size() - pi);
+      break;
+    }
+    // At least one payload.
+    auto& payload = messages[pi + 1];
 
     if (payload.get() == nullptr && consume == true) {
       // If the payload is not there, it means we already
@@ -393,14 +537,14 @@ void DataProcessingHelpers::cleanForwardedMessages(std::span<fair::mq::MessagePt
 }
 
 auto DataProcessingHelpers::routeForwardedMessageSet(FairMQDeviceProxy& proxy,
-                                                     std::vector<std::span<fair::mq::MessagePtr>>& currentSetOfInputs,
+                                                     SlotArena& currentSetOfInputs,
                                                      const bool copyByDefault, bool consume) -> std::vector<fair::mq::Parts>
 {
   // we collect all messages per forward in a map and send them together
   std::vector<fair::mq::Parts> forwardedParts(proxy.getNumForwardChannels());
 
-  for (size_t ii = 0, ie = currentSetOfInputs.size(); ii < ie; ++ii) {
-    routeForwardedMessages(proxy, currentSetOfInputs[ii], forwardedParts, copyByDefault, consume);
+  for (size_t ii = 0, ie = currentSetOfInputs.numInputs(); ii < ie; ++ii) {
+    routeForwardedMessages(proxy, currentSetOfInputs.cell(ii), forwardedParts, copyByDefault, consume);
   }
   return forwardedParts;
 };

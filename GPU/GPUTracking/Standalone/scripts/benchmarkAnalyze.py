@@ -15,7 +15,10 @@
 #   allkernels: keep kernels whose maximum is below SMALL_FRACTION_KERNELS of the pipeline time
 #   minKernelTime=n: keep kernels whose maximum is at least n us instead (overrides the fraction)
 #   kernelFilter=xxx: keep only kernels whose name contains xxx
-#   allcommits: keep commits whose compilation failed or that compiled nothing (nochange.txt)
+#   allcommits: keep commits whose compilation failed, whose runs all failed (neither QA nor timing results), or that compiled nothing (nochange.txt); explicitly skipped commits (folder with skipped.txt) are always dropped
+#   noqa: no QA columns (incl. the QA tracks) and QA plots
+#   nokernels: no kernel columns and kernel plot
+#   listmissing: print author date, hash and the first 150 characters of the message of all commits of the range without result folder (or still running)
 # Processes the folders RESULT_DIR/benchmarkResults/<hash>/ (created by benchmarkCommits.py) of the commits in the range FIRST_COMMIT..LAST_COMMIT (both included, any git revisions of GIT_REPO, one must be an ancestor of the other),
 # ordered as benchmarkCommits.py processes them: ancestors before descendants, commits without such a relation (only with merges) by commit date.
 # Needs matplotlib (available in the environment of prepare.sh). Writes RESULT_DIR/benchmarkPlots.html (interactive), RESULT_DIR/benchmarkPlot_<plot>.pdf,
@@ -56,7 +59,7 @@ SMALL_FRACTION_KERNELS = 0.001
 TOP_PIPELINE, TOP_OTHER = 0.95, 0.9  # Fraction of the plot height reached by the maximum of the pipeline time / of the steps or kernels with the pipeline time on the second axis
 MESSAGE_WIDTH = "30em"  # Display width of the commit message column in the table, longer messages are cut with "..." by the browser
 PLOT_KERNELS = 10  # Number of slowest kernels (in table order) in the kernel plot
-OPTIONS = ("allsteps", "allkernels", "allcommits", "minKernelTime=", "kernelFilter=")
+OPTIONS = ("allsteps", "allkernels", "allcommits", "minKernelTime=", "kernelFilter=", "noqa", "nokernels", "listmissing")
 
 # QA values taken from qa.txt: (column name, regex with the value as group 1, +1 if higher is better, -1 if lower is better, 0 neutral, threshold category)
 # Eff / clone / fake: the first number of the QA Stats line, the average over the pt bins (the number in brackets is the ratio of the sums over all tracks)
@@ -74,6 +77,7 @@ QA_VALUES = [
     ("QA Fake attached clusters (%)", (RE_QA_CLUSTERS % "Fake attached clusters", 2), -1, "qa"),
     ("QA Adjacent clusters (not rejected) (%)", (RE_QA_CLUSTERS % "Adjacent clusters \\(not rejected\\)", 2), 0, "qa"),
     ("QA Fake adjacent clusters (not rejected) (%)", (RE_QA_CLUSTERS % "Fake adjacent clusters \\(not rejected\\)", 2), -1, "qa"),
+    ("QA Tracks w/o inner row", (r"^\s*Tracks w/o inner row: +([\d,]+)", 1), -1, "qacount"),  # Tracks whose lowest cluster is > 3 rows above the lowest MC row (< 10), |phi| < 0.15 (padrow3 histogram of the QA)
 ]
 QA_EFF_PLOT = ([n for n, _, _, _ in QA_VALUES[3:6]], [n for n, _, _, _ in QA_VALUES[:3]])  # Plot with eff / clone / fake: Sec all on the left, Prim findable on the right axis
 QA_DELTA_STEPS = (1, 0.1)  # QA plots: change in percent points per grid line on the left / right axis
@@ -109,6 +113,9 @@ def readLines(path):
 
 def parseCommit(d):
     r = {"pipeline": {}, "qa": {}, "qaTracks": None, "steps": {}, "kernels": {}, "status": ""}
+    if os.path.exists(os.path.join(d, "skipped.txt")):
+        r["status"] = "skipped"
+        return r
     if os.path.exists(os.path.join(d, "compilation.failed")):
         r["status"] = "compilation failed"
         return r
@@ -471,6 +478,10 @@ def main():
     position = {h: i for i, h in enumerate(history)}  # Commit number: position in the git history of the range, also counting commits without results or dropped ones
     dates = {h: m for h, m in history.items() if os.path.isdir(os.path.join(resultDir, h)) and not os.path.exists(os.path.join(resultDir, h, "running.tmp"))}  # running.tmp: commit still being benchmarked
     print("%d commits in range, %d with results" % (len(history), len(dates)))
+    if "listmissing" in options:
+        for h, m in history.items():
+            if h not in dates:
+                print("%s %s %s%s" % (m[0], h, m[2][:150], " (running.tmp)" if os.path.isdir(os.path.join(resultDir, h)) else ""))
     results = []
     for h in dates:
         r = parseCommit(os.path.join(resultDir, h))
@@ -479,12 +490,19 @@ def main():
         r["dates"] = dates[h]
         results.append(r)
 
+    n = len(results)
+    results = [r for r in results if r["status"] != "skipped"]  # Explicitly skipped commits (skipped.txt) have no results, dropped always
+    nSkipped = n - len(results)
+    if "allcommits" in options and nSkipped:
+        print("Dropping %d commits (%d * explicitly skipped)" % (nSkipped, nSkipped))
     if "allcommits" not in options:
-        n = len(results)
-        nFailed = sum(r["status"] == "compilation failed" for r in results)
-        results = [r for r in results if r["status"] not in ("compilation failed", "no change")]
+        for r in results:
+            if r["status"].startswith("failed") and r["qaTracks"] is None and not any(v is not None for k in ("pipeline", "qa", "steps", "kernels") for v in r[k].values()):
+                r["status"] = "no results"  # all runs failed
+        nDrop = {s: sum(r["status"] == s for r in results) for s in ("compilation failed", "no results", "no change")}
+        results = [r for r in results if r["status"] not in nDrop]
         if n != len(results):
-            print("Dropping %d commits (%d * compilation failed, %d * no code changes)" % (n - len(results), nFailed, n - len(results) - nFailed))
+            print("Dropping %d commits (%d * compilation failed, %d * all runs failed, %d * no code changes, %d * explicitly skipped)" % (n - len(results), *nDrop.values(), nSkipped))
 
     pipelineNames = mergeNames(results, "pipeline")
     stepNames = mergeNames(results, "steps")
@@ -509,12 +527,16 @@ def main():
         kernelNames = [n for n in kernelNames if maxValue(results, "kernels", n) >= limit]
     if "kernelFilter" in options:
         kernelNames = [n for n in kernelNames if options["kernelFilter"] in n]
+    if "nokernels" in options:
+        kernelNames = []
+    if "noqa" in options:
+        qaNames = []
 
     qaBetter = {n: (b, c) for n, _, b, c in QA_VALUES}
     tableSteps = [n for n in stepNames if not n.endswith(" CPU")]  # Table: total time per step, DMA and general steps as they are
     # Column groups: (title, [(column name, getter, category, better)]), better: +1 higher is better, -1 lower is better, 0 neutral
     groups = [("Commit", [("Commit", None, None, 0), ("Message", None, None, 0)]),
-              ("Physics", [("Tracks (average) - pipelined", lambda r: r["pipeline"].get("Tracks (average)"), "tracks", 0), ("Tracks (average) - QA", lambda r: r["qaTracks"], "qacount", 0)] + [(n, (lambda n: lambda r: r["qa"].get(n))(n), qaBetter[n][1], qaBetter[n][0]) for n in qaNames]),
+              ("Physics", [("Tracks (average) - pipelined", lambda r: r["pipeline"].get("Tracks (average)"), "tracks", 0), ("Tracks (average) - QA", lambda r: r["qaTracks"], "qacount", 0)][:1 if "noqa" in options else 2] + [(n, (lambda n: lambda r: r["qa"].get(n))(n), qaBetter[n][1], qaBetter[n][0]) for n in qaNames]),
               ("Time (us)", [("Pipeline time per event (us)", lambda r: r["pipeline"].get("Pipeline time per event (us)"), "pipeline", -1)]),
               ("Steps (us)", [("Step " + n, (lambda n: lambda r: r["steps"].get(n))(n), "step", -1) for n in tableSteps]),
               ("Kernels (us)", [("Kernel " + n, (lambda n: lambda r: r["kernels"].get(n))(n), "kernel", -1) for n in kernelNames])]
@@ -631,7 +653,7 @@ document.querySelectorAll("td").forEach(td => {
     # Plot specs: name (PDF file), title, series (left axis), series2 (right axis), scale (value / scale on the axis), unit (tooltip), axis labels
     plotDates = []  # Author date of the first commit, then max(author date, previous date + 1 h)
     for r in results:
-        d = datetime.datetime.fromisoformat(r["dates"][0])
+        d = datetime.datetime.fromisoformat(r["dates"][0].replace("Z", "+00:00"))  # Python < 3.11 does not accept Z
         plotDates.append(d if not plotDates else max(d, plotDates[-1] + datetime.timedelta(hours=1)))
     plots = [dict(timePlot, name="pipeline", title="Total wall time per event", series=[pipeline], series2=[]),
              dict(timePlot, name="pipeline_date", title="Total wall time per event vs. date", series=[pipeline], series2=[], dates=plotDates, xlabel="author date (at least 1 h after the previous commit)"),

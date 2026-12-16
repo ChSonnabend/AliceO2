@@ -110,6 +110,7 @@ class TrackMCStudy final : public Task
   bool acceptMCCharged(const MCTrack& tr, const o2::MCCompLabel& lb, int followDec = -1);
   bool propagateToRefX(o2::track::TrackParCov& trcTPC, o2::track::TrackParCov& trcITS);
   bool refitV0(int i, o2::dataformats::V0& v0, const o2::globaltracking::RecoContainer& recoData);
+  o2::track::TrackParCov getProngSeed(GTrackID gid, int vtxID, const o2::globaltracking::RecoContainer& recoData) const;
   bool refitCascade(int i, o2::dataformats::Cascade& casc, o2::dataformats::V0& v0, const o2::globaltracking::RecoContainer& recoData);
   void updateTimeDependentParams(ProcessingContext& pc);
   float getDCAYCut(float pt) const;
@@ -223,6 +224,7 @@ void TrackMCStudy::updateTimeDependentParams(ProcessingContext& pc)
     o2::its::GeometryTGeo::Instance()->fillMatrixCache(o2::math_utils::bit2Mask(o2::math_utils::TransformType::T2GRot) | o2::math_utils::bit2Mask(o2::math_utils::TransformType::T2L));
     if (mCheckSV) {
       const auto& svparam = o2::vertexing::SVertexerParams::Instance();
+      svparam.checkCollinearType();
       mFitterV0.setBz(o2::base::Propagator::Instance()->getNominalBz());
       mFitterV0.setOldMode(svparam.oldDCAFitterMode);
       mFitterV0.setUseAbsDCA(svparam.useAbsDCA);
@@ -1414,15 +1416,15 @@ bool TrackMCStudy::addMCParticle(const MCTrack& mcPart, const o2::MCCompLabel& l
 bool TrackMCStudy::refitV0(int i, o2::dataformats::V0& v0, const o2::globaltracking::RecoContainer& recoData)
 {
   const auto& id = recoData.getV0sIdx()[i];
-  auto seedP = recoData.getTrackParam(id.getProngID(0));
-  auto seedN = recoData.getTrackParam(id.getProngID(1));
+  auto seedP = getProngSeed(id.getProngID(0), id.getVertexID(), recoData);
+  auto seedN = getProngSeed(id.getProngID(1), id.getVertexID(), recoData);
   bool isTPConly = (id.getProngID(0).getSource() == GTrackID::TPC) || (id.getProngID(1).getSource() == GTrackID::TPC);
   const auto& svparam = o2::vertexing::SVertexerParams::Instance();
   if (svparam.mTPCTrackPhotonTune && isTPConly) {
     mFitterV0.setMaxDZIni(svparam.mTPCTrackMaxDZIni);
     mFitterV0.setMaxDXYIni(svparam.mTPCTrackMaxDXYIni);
-    mFitterV0.setMaxChi2(svparam.mTPCTrackMaxChi2);
-    mFitterV0.setCollinear(true);
+    mFitterV0.setMaxChi2(svparam.getTPCPhotonMaxChi2());
+    mFitterV0.setCollinearMode(svparam.mCollinearType);
   }
   int nCand = mFitterV0.process(seedP, seedN);
   if (svparam.mTPCTrackPhotonTune && isTPConly) { // restore
@@ -1430,7 +1432,7 @@ bool TrackMCStudy::refitV0(int i, o2::dataformats::V0& v0, const o2::globaltrack
     mFitterV0.setMaxDZIni(svparam.maxDZIni);
     mFitterV0.setMaxDXYIni(svparam.maxDXYIni);
     mFitterV0.setMaxChi2(svparam.maxChi2);
-    mFitterV0.setCollinear(false);
+    mFitterV0.setCollinearMode(o2::vertexing::DCAFitterN<2>::CollinearOff);
   }
   if (nCand == 0) { // discard this pair
     return false;
@@ -1445,6 +1447,9 @@ bool TrackMCStudy::refitV0(int i, o2::dataformats::V0& v0, const o2::globaltrack
   trPProp.getPxPyPzGlo(pP);
   trNProp.getPxPyPzGlo(pN);
   std::array<float, 3> pV0 = {pP[0] + pN[0], pP[1] + pN[1], pP[2] + pN[2]};
+  if (mFitterV0.getCollinearModeUsed() >= o2::vertexing::DCAFitterN<2>::CollinearConstrained) { // as in the SVertexer
+    mFitterV0.createParentTrackPar(cand).getPxPyPzGlo(pV0);
+  }
   auto p2V0 = pV0[0] * pV0[0] + pV0[1] * pV0[1] + pV0[2] * pV0[2];
   const auto& pv = recoData.getPrimaryVertex(id.getVertexID());
   const auto v0XYZ = mFitterV0.getPCACandidatePos(cand);
@@ -1456,6 +1461,32 @@ bool TrackMCStudy::refitV0(int i, o2::dataformats::V0& v0, const o2::globaltrack
   return true;
 }
 
+o2::track::TrackParCov TrackMCStudy::getProngSeed(GTrackID gid, int vtxID, const o2::globaltracking::RecoContainer& recoData) const
+{
+  // prong track as the V0 finder fits it (SVertexer::processTPCTrack, correctTPCTrack): a TPC-only track with clusters on one side
+  // only is shifted in z from its time0 to the time of the vertex of the V0, its z error enlarged by the vertex time error; one with
+  // clusters on both sides keeps its z, the error enlarged by half its time window. Same as SVStudySpec::getProngSeed
+  auto seed = recoData.getTrackParam(gid);
+  if (gid.getSource() != GTrackID::TPC) {
+    return seed;
+  }
+  const auto& trTPC = recoData.getTPCTrack(gid);
+  const float mus2TB = 1.f / (8 * o2::constants::lhc::LHCBunchSpacingMUS);
+  const float tpcBin2Z = mTPCVDriftHelper.getVDriftObject().getVDrift() / mus2TB; // as in SVertexer::setTPCVDrift / setTPCTBin
+  float tTB = trTPC.getTime0();
+  float tTBErr = 0.5f * (trTPC.getDeltaTBwd() + trTPC.getDeltaTFwd());
+  if (!trTPC.hasBothSidesClusters()) {
+    const auto& ts = recoData.getPrimaryVertex(vtxID).getTimeStamp();
+    tTB = ts.getTimeStamp() * mus2TB;
+    tTBErr = ts.getTimeStampError() * mus2TB;
+  }
+  const float dDrift = (tTB - trTPC.getTime0()) * tpcBin2Z;
+  const float driftErr = tTBErr * tpcBin2Z;
+  seed.setZ(trTPC.getZ() + (trTPC.hasASideClustersOnly() ? dDrift : -dDrift));
+  seed.setCov(seed.getSigmaZ2() + driftErr * driftErr, o2::track::kSigZ2);
+  return seed;
+}
+
 bool TrackMCStudy::refitCascade(int i, o2::dataformats::Cascade& casc, o2::dataformats::V0& v0, const o2::globaltracking::RecoContainer& recoData)
 {
   const auto& cascIdx = recoData.getCascadesIdx()[i];
@@ -1463,7 +1494,7 @@ bool TrackMCStudy::refitCascade(int i, o2::dataformats::Cascade& casc, o2::dataf
     v0.invalidate();
     return false;
   }
-  auto bach = recoData.getTrackParam(cascIdx.getBachelorID());
+  auto bach = getProngSeed(cascIdx.getBachelorID(), cascIdx.getVertexID(), recoData);
   if (mFitterCasc.process(v0, bach) == 0) {
     return false;
   }
